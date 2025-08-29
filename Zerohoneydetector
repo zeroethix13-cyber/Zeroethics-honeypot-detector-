@@ -1,0 +1,882 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ZeroEthics Honeypot Detector – Pro Advanced Edition (v2)
+Single-file Tkinter app for defensive security on assets you own or have permission to test.
+
+• Port Profiles: Custom / Top 100 / Top 1000 / Full (1–65535) – auto-scan all ports
+• Real-time results table with colored risk tags & filters
+• Smarter heuristics: duplicate banners across ports, service/port mismatches, tarpits
+• Post-scan correlation that updates scores
+• Export to CSV/HTML/JSON
+• NEW: Target can be an IP **or** a Domain – resolves A/AAAA and scans all resolved IPs
+• NEW: Auto SNI/Host header when domain is used
+• NEW: Progress updates across multiple IPs
+
+Use responsibly and legally.
+"""
+
+import socket
+import ssl
+import time
+import json
+import re
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from ipaddress import ip_address, ip_network
+from typing import Optional, List, Tuple
+
+import tkinter as tk
+from tkinter import ttk, messagebox, scrolledtext, filedialog
+
+############################
+# Configuration & Signatures
+############################
+DEFAULT_TIMEOUT = 2.5
+DEFAULT_CONNECT_DELAY = 0.0  # seconds between connection attempts (rate limit)
+DEFAULT_WORKERS = 128
+MAX_BANNER_BYTES = 2048
+TLS_HANDSHAKE_TIMEOUT = 3.0
+HTTP_HEAD_TIMEOUT = 3.0
+
+# Small, practical top-port sets (hand-picked/common). Top1000 is generated procedurally below.
+TOP_100 = [
+    21,22,23,25,53,80,110,111,135,139,143,443,445,465,587,993,995,1723,2049,3306,3389,5060,5432,5900,6379,8080,8443,
+    1025,1433,1521,15672,27017,27018,27019,5000,8000,8888,9200,27015,27016,11211,389,636,1352,5901,5902,
+]
+# A light-weight "top 1000" generator using ranges + commons; not a verbatim nmap list.
+TOP_1000 = sorted(set(TOP_100 +
+    [p for p in range(1,1025)] +
+    [8000,8001,8008,8080,8081,8088,8443,8888,9000,9001,9092,9200,9300,10000,11211,27015,27016,27017,27018,27019,
+     25565,25566,5000,5001,5002,5601,6379,6380,7001,7002,7199,7443,7777,8002,8010,8060,8181,8686,8761,8883,9090,9443]
+))
+
+HONEYPOT_SIGNATURES = [
+    r"cowrie", r"kippo", r"dionaea", r"glastopf", r"conpot", r"snare", r"elasticpot",
+    r"tanner", r"shockpot", r"smtp\-honeypot", r"amun", r"wordpot", r"honeyd",
+    r"(default|emulated)\s*(banner|service)", r"honeypot", r"sensor", r"research only",
+]
+
+GENERIC_FAKE_HINTS = [
+    r"Ubuntu.*OpenSSH",
+    r"Dropbear sshd",
+    r"nginx/1\.\d+\.\d+",
+    r"Apache/2\.4\.\d+\s*\(Unix\)",
+    r"Microsoft-IIS/10\.0",
+]
+
+ODD_PORT_EXPECTATION = {
+    "ssh": {22},
+    "http": {80, 8080, 8000, 8888},
+    "https": {443, 8443},
+    "rdp": {3389},
+    "ftp": {21},
+    "telnet": {23},
+    "smtp": {25, 587},
+}
+
+############################
+# Utilities
+############################
+
+def parse_ports(port_text: str):
+    """Parse entries like "22,80,443,8000-8010" into a sorted unique list of ints."""
+    ports = set()
+    for chunk in re.split(r"[\s,]+", port_text.strip()):
+        if not chunk:
+            continue
+        if '-' in chunk:
+            a, b = chunk.split('-', 1)
+            a, b = int(a), int(b)
+            if a > b:
+                a, b = b, a
+            for p in range(a, b + 1):
+                if 1 <= p <= 65535:
+                    ports.add(p)
+        else:
+            p = int(chunk)
+            if 1 <= p <= 65535:
+                ports.add(p)
+    return sorted(ports)
+
+
+def safe_gethostbyaddr(ip: str):
+    try:
+        return socket.gethostbyaddr(ip)[0]
+    except Exception:
+        return None
+
+
+def recv_banner(sock: socket.socket, max_bytes=MAX_BANNER_BYTES):
+    sock.settimeout(DEFAULT_TIMEOUT)
+    try:
+        data = sock.recv(max_bytes)
+        return data.decode(errors="ignore") if data else ""
+    except Exception:
+        return ""
+
+
+def try_tls_sniff(ip: str, port: int, server_name: Optional[str]):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    banner = ""
+    cert_summary = None
+    t0 = time.time()
+    try:
+        with socket.create_connection((ip, port), TLS_HANDSHAKE_TIMEOUT) as raw:
+            with ctx.wrap_socket(raw, server_hostname=server_name or ip) as ssock:
+                ssock.settimeout(0.5)
+                try:
+                    banner = ssock.recv(128).decode(errors="ignore")
+                except Exception:
+                    pass
+                cert = ssock.getpeercert()
+                if cert:
+                    subj = dict(x for ((k, v),) in cert.get('subject', []))
+                    issr = dict(x for ((k, v),) in cert.get('issuer', []))
+                    cert_summary = {
+                        "subject": subj.get('commonName') or subj.get('CN'),
+                        "issuer": issr.get('commonName') or issr.get('CN'),
+                        "notBefore": cert.get('notBefore'),
+                        "notAfter": cert.get('notAfter'),
+                        "subjectAltName": cert.get('subjectAltName'),
+                    }
+    except Exception:
+        pass
+    t1 = time.time()
+    return banner, cert_summary, round(t1 - t0, 3)
+
+
+def http_head(ip: str, port: int, host_header: Optional[str]):
+    try:
+        with socket.create_connection((ip, port), HTTP_HEAD_TIMEOUT) as s:
+            s.settimeout(HTTP_HEAD_TIMEOUT)
+            host = host_header or ip
+            req = f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            s.sendall(req.encode())
+            data = s.recv(MAX_BANNER_BYTES).decode(errors="ignore")
+            return data
+    except Exception:
+        return ""
+
+def resolve_target_ips(target: str) -> Tuple[str, List[str]]:
+    """
+    Accepts IP or domain. Returns (display_target, list_of_ips).
+    De-dupes and preserves both IPv4/IPv6 using getaddrinfo.
+    """
+    # If it's a literal IP, just return it
+    try:
+        ip_address(target)
+        return target, [target]
+    except ValueError:
+        pass
+
+    # Domain: resolve A/AAAA
+    try:
+        infos = socket.getaddrinfo(target, None, proto=socket.IPPROTO_TCP)
+        ips = []
+        for fam, _, _, _, sa in infos:
+            ip_str = sa[0]
+            # de-dupe
+            if ip_str not in ips:
+                ips.append(ip_str)
+        return target, ips
+    except Exception as e:
+        raise ValueError(f"DNS resolution failed for {target}: {e}")
+
+############################
+# Core detection
+############################
+
+def detect_honeypot(ip: str, port: int, settings: dict, log_callback, sni_host: Optional[str] = None):
+    """Perform safe checks and return a dict result with scoring and metadata."""
+    result = {
+        "ip": ip,
+        "port": port,
+        "service_guess": None,
+        "banner": "",
+        "tls_cert": None,
+        "rtt": None,
+        "http_head": "",
+        "score": 0,
+        "reasons": [],
+    }
+
+    timeout = float(settings.get("timeout", DEFAULT_TIMEOUT))
+    rate_delay = float(settings.get("rate_delay", DEFAULT_CONNECT_DELAY))
+    sni = settings.get("sni") or sni_host or None
+
+    # Connect and banner grab (IPv4/IPv6 friendly)
+    t0 = time.time()
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as sock:
+            # small pause to let banners arrive
+            sock.settimeout(0.6)
+            banner = recv_banner(sock)
+        t1 = time.time()
+        result["rtt"] = round(t1 - t0, 3)
+        result["banner"] = banner.strip()
+        log_callback(f"[+]{ip}:{port} connected in {result['rtt']}s | banner={banner[:120]!r}")
+    except socket.timeout:
+        result["score"] += 40
+        result["reasons"].append("Connection timed out (possible tarpitting)")
+        log_callback(f"[!] {ip}:{port} timeout")
+    except Exception as e:
+        result["score"] += 10
+        result["reasons"].append(f"Connection error: {e}")
+        log_callback(f"[!] {ip}:{port} error: {e}")
+
+    # Heuristic: slow or very fast
+    if result["rtt"] is not None:
+        if result["rtt"] > max(1.5, timeout * 0.6):
+            result["score"] += 20
+            result["reasons"].append("Slow response (emulation or tarpitting)")
+        elif result["rtt"] < 0.01:
+            result["score"] += 5
+            result["reasons"].append("Unusually fast response")
+
+    # Signature match
+    banner_lower = result["banner"].lower()
+    for sig in HONEYPOT_SIGNATURES:
+        if re.search(sig, banner_lower, re.I):
+            result["score"] += 65
+            result["reasons"].append(f"Signature match: {sig}")
+            break
+
+    for hint in GENERIC_FAKE_HINTS:
+        if re.search(hint, result["banner"], re.I):
+            result["score"] += 8
+            result["reasons"].append(f"Generic signature: {hint}")
+
+    # Guess service from banner
+    if 'ssh' in banner_lower:
+        result["service_guess"] = "ssh"
+    elif 'http' in banner_lower or 'server:' in banner_lower:
+        result["service_guess"] = "http"
+    elif 'smtp' in banner_lower:
+        result["service_guess"] = "smtp"
+    elif 'rdp' in banner_lower or 'mstshash' in banner_lower:
+        result["service_guess"] = "rdp"
+
+    # TLS probe for common TLS ports
+    if port in {443, 8443, 993, 995, 465, 587} or (result["service_guess"] in {"https"}):
+        tls_banner, cert, tls_rtt = try_tls_sniff(ip, port, sni)
+        result["tls_cert"] = cert
+        if cert:
+            log_callback(f"[+] TLS {ip}:{port} cert: subj={cert.get('subject')} issuer={cert.get('issuer')}")
+        if tls_banner:
+            result["banner"] = (result["banner"] + " \n" + tls_banner).strip()
+        if tls_rtt and tls_rtt > 1.5:
+            result["score"] += 10
+            result["reasons"].append("Slow TLS handshake")
+
+    # HTTP HEAD for likely HTTP(S)
+    if port in {80, 8080, 8000, 8888, 443, 8443} or (result["service_guess"] in {"http"}):
+        head = http_head(ip, port, sni)
+        if head:
+            result["http_head"] = head[:MAX_BANNER_BYTES]
+            m = re.search(r"^Server:\s*(.+)$", head, re.I | re.M)
+            if m:
+                server = m.group(1).strip()
+                log_callback(f"[+] HTTP Server @ {ip}:{port}: {server[:80]}")
+
+    # Odd port heuristic
+    if result["service_guess"]:
+        expected = ODD_PORT_EXPECTATION.get(result["service_guess"], set())
+        if expected and port not in expected:
+            result["score"] += 10
+            result["reasons"].append(f"{result['service_guess'].upper()} on uncommon port {port}")
+
+    # Optional small rate delay to be nice
+    if rate_delay > 0:
+        time.sleep(rate_delay)
+
+    # Classification
+    if result["score"] >= 70:
+        result["classification"] = "High chance of honeypot"
+    elif result["score"] >= 40:
+        result["classification"] = "Medium suspicion"
+    else:
+        result["classification"] = "Likely not a honeypot"
+
+    return result
+
+############################
+# UI
+############################
+
+class ZeroEthicsProApp(ttk.Frame):
+    def __init__(self, master):
+        super().__init__(master)
+        self.master = master
+        self.master.title("ZeroEthics – Honeypot Detector (Pro Advanced)")
+        self.master.geometry("1100x720")
+        self.master.minsize(1000, 640)
+        self.pack(fill=tk.BOTH, expand=True)
+
+        self._apply_style()
+        self._build_ui()
+
+        self.scanning = False
+        self.cancel_event = threading.Event()
+        self.results = []
+        self.lock = threading.Lock()
+        self.resolved_ips: List[str] = []
+        self.display_target = ""
+
+    def _apply_style(self):
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("Title.TLabel", font=("Segoe UI", 18, "bold"), foreground="#a40000")
+        style.configure("Subtle.TLabel", foreground="#666")
+        style.configure("Good.TLabel", foreground="#0a7f00")
+        style.configure("Warn.TLabel", foreground="#b36b00")
+        style.configure("Bad.TLabel", foreground="#b00020")
+        style.configure("TButton", padding=8)
+        style.configure("Run.TButton", background="#0a7f00", foreground="#fff")
+        style.configure("Stop.TButton", background="#b00020", foreground="#fff")
+        style.configure("Card.TLabelframe", padding=10)
+
+    def _build_ui(self):
+        topbar = ttk.Frame(self)
+        topbar.pack(fill=tk.X, padx=12, pady=8)
+
+        ttk.Label(topbar, text="ZeroEthics Cyber Honeypot Tool – Pro", style="Title.TLabel").pack(side=tk.LEFT)
+        ttk.Label(topbar, text="Powered by Ramesh Jangir", style="Subtle.TLabel").pack(side=tk.RIGHT)
+
+        nb = ttk.Notebook(self)
+        nb.pack(fill=tk.BOTH, expand=True, padx=12, pady=8)
+
+        # Tabs
+        self.tab_scan = ttk.Frame(nb)
+        self.tab_results = ttk.Frame(nb)
+        self.tab_settings = ttk.Frame(nb)
+        self.tab_about = ttk.Frame(nb)
+        nb.add(self.tab_scan, text="Scan")
+        nb.add(self.tab_results, text="Results")
+        nb.add(self.tab_settings, text="Settings")
+        nb.add(self.tab_about, text="About")
+
+        self._build_scan_tab()
+        self._build_results_tab()
+        self._build_settings_tab()
+        self._build_about_tab()
+
+    # --- Scan Tab ---
+    def _build_scan_tab(self):
+        frm = ttk.Frame(self.tab_scan)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.columnconfigure(0, weight=1)
+        frm.columnconfigure(1, weight=1)
+
+        input_card = ttk.Labelframe(frm, text="Target", style="Card.TLabelframe")
+        input_card.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+        input_card.columnconfigure(1, weight=1)
+
+        ttk.Label(input_card, text="Target IP / Domain").grid(row=0, column=0, sticky="w", padx=6, pady=6)
+        self.ent_ip = ttk.Entry(input_card)
+        self.ent_ip.grid(row=0, column=1, sticky="ew", padx=6, pady=6)
+
+        # Port profile selector
+        ttk.Label(input_card, text="Port Profile").grid(row=1, column=0, sticky="w", padx=6, pady=6)
+        self.cmb_profile = ttk.Combobox(input_card, state="readonly", values=[
+            "Custom", "Top 100", "Top 1000", "Full (1-65535)"
+        ])
+        self.cmb_profile.current(1)
+        self.cmb_profile.grid(row=1, column=1, sticky="ew", padx=6, pady=6)
+
+        ttk.Label(input_card, text="Custom Ports (when Profile=Custom)").grid(row=2, column=0, sticky="w", padx=6, pady=6)
+        self.ent_ports = ttk.Entry(input_card)
+        self.ent_ports.insert(0, "22,80,443")
+        self.ent_ports.grid(row=2, column=1, sticky="ew", padx=6, pady=6)
+
+        self.chk_consent_var = tk.BooleanVar(value=False)
+        self.chk_consent = ttk.Checkbutton(
+            input_card,
+            text="I have authorization to test this target",
+            variable=self.chk_consent_var
+        )
+        self.chk_consent.grid(row=3, column=0, columnspan=2, sticky="w", padx=6, pady=6)
+
+        action_bar = ttk.Frame(input_card)
+        action_bar.grid(row=4, column=0, columnspan=2, sticky="ew", padx=6, pady=6)
+        action_bar.columnconfigure(0, weight=1)
+        action_bar.columnconfigure(1, weight=0)
+        action_bar.columnconfigure(2, weight=0)
+
+        self.btn_start = ttk.Button(action_bar, text="Start Scan", command=self.start_scan, style="Run.TButton")
+        self.btn_start.grid(row=0, column=1, padx=4)
+        self.btn_stop = ttk.Button(action_bar, text="Stop", command=self.stop_scan, style="Stop.TButton")
+        self.btn_stop.grid(row=0, column=2, padx=4)
+
+        # Summary badges
+        summary = ttk.Labelframe(frm, text="Summary (live)", style="Card.TLabelframe")
+        summary.grid(row=0, column=1, sticky="nsew", padx=8, pady=8)
+        self.var_total = tk.StringVar(value="0")
+        self.var_hi = tk.StringVar(value="0")
+        self.var_med = tk.StringVar(value="0")
+        self.var_lo = tk.StringVar(value="0")
+        ttk.Label(summary, text="Total Ports:").grid(row=0, column=0, sticky="w")
+        ttk.Label(summary, textvariable=self.var_total, style="Title.TLabel").grid(row=0, column=1, sticky="w")
+        ttk.Label(summary, text="High:", style="Bad.TLabel").grid(row=1, column=0, sticky="w")
+        ttk.Label(summary, textvariable=self.var_hi, style="Bad.TLabel").grid(row=1, column=1, sticky="w")
+        ttk.Label(summary, text="Medium:", style="Warn.TLabel").grid(row=2, column=0, sticky="w")
+        ttk.Label(summary, textvariable=self.var_med, style="Warn.TLabel").grid(row=2, column=1, sticky="w")
+        ttk.Label(summary, text="Low:", style="Good.TLabel").grid(row=3, column=0, sticky="w")
+        ttk.Label(summary, textvariable=self.var_lo, style="Good.TLabel").grid(row=3, column=1, sticky="w")
+
+        log_card = ttk.Labelframe(frm, text="Live Log", style="Card.TLabelframe")
+        log_card.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=8, pady=8)
+        frm.rowconfigure(1, weight=1)
+
+        self.txt_log = scrolledtext.ScrolledText(log_card, height=10, wrap=tk.WORD)
+        self.txt_log.pack(fill=tk.BOTH, expand=True)
+
+        prog_bar_frame = ttk.Frame(frm)
+        prog_bar_frame.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(0,8))
+        self.prog = ttk.Progressbar(prog_bar_frame, mode="determinate")
+        self.prog.pack(fill=tk.X, expand=True)
+
+    # --- Results Tab ---
+    def _build_results_tab(self):
+        frm = ttk.Frame(self.tab_results)
+        frm.pack(fill=tk.BOTH, expand=True)
+        frm.rowconfigure(2, weight=1)
+        frm.columnconfigure(0, weight=1)
+
+        # Toolbar & filters
+        toolbar = ttk.Frame(frm)
+        toolbar.grid(row=0, column=0, sticky="ew", padx=8, pady=6)
+        ttk.Button(toolbar, text="Export CSV", command=self.export_csv).pack(side=tk.LEFT, padx=4)
+        ttk.Button(toolbar, text="Export HTML", command=self.export_html).pack(side=tk.LEFT, padx=4)
+        ttk.Button(toolbar, text="Export JSON", command=self.export_json).pack(side=tk.LEFT, padx=4)
+        ttk.Label(toolbar, text="Filter score ≥").pack(side=tk.LEFT, padx=(16,4))
+        self.ent_min_score = ttk.Entry(toolbar, width=6)
+        self.ent_min_score.insert(0, "0")
+        self.ent_min_score.pack(side=tk.LEFT)
+        ttk.Button(toolbar, text="Apply", command=self.apply_filter).pack(side=tk.LEFT, padx=6)
+        ttk.Label(toolbar, text="Tip: Click column headers to sort.", style="Subtle.TLabel").pack(side=tk.RIGHT)
+
+        cols = ("ip", "port", "service", "rtt", "score", "classification")
+        self.tree = ttk.Treeview(frm, columns=cols, show="headings")
+        for c, text in [
+            ("ip", "IP"),
+            ("port", "Port"),
+            ("service", "Service"),
+            ("rtt", "RTT (s)"),
+            ("score", "Score"),
+            ("classification", "Classification"),
+        ]:
+            self.tree.heading(c, text=text, command=lambda col=c: self._sort_tree(col, False))
+            self.tree.column(c, width=120 if c != 'classification' else 260, anchor=tk.W)
+        self.tree.grid(row=1, column=0, sticky="nsew", padx=8, pady=6)
+
+        # Row color tags
+        self.tree.tag_configure('hi', foreground='#b00020')
+        self.tree.tag_configure('med', foreground='#b36b00')
+        self.tree.tag_configure('lo', foreground='#0a7f00')
+
+        # Inspector panel
+        inspector = ttk.Labelframe(frm, text="Inspector", style="Card.TLabelframe")
+        inspector.grid(row=2, column=0, sticky="nsew", padx=8, pady=6)
+        self.txt_details = scrolledtext.ScrolledText(inspector, height=12, wrap=tk.WORD)
+        self.txt_details.pack(fill=tk.BOTH, expand=True)
+
+        self.tree.bind("<<TreeviewSelect>>", self._on_select_result)
+
+    # --- Settings Tab ---
+    def _build_settings_tab(self):
+        frm = ttk.Frame(self.tab_settings)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        net_card = ttk.Labelframe(frm, text="Network", style="Card.TLabelframe")
+        net_card.pack(fill=tk.X, padx=8, pady=8)
+        for i in range(2):
+            net_card.columnconfigure(i, weight=1)
+
+        ttk.Label(net_card, text="Timeout (s)").grid(row=0, column=0, sticky="w", padx=6, pady=6)
+        self.ent_timeout = ttk.Entry(net_card)
+        self.ent_timeout.insert(0, str(DEFAULT_TIMEOUT))
+        self.ent_timeout.grid(row=0, column=1, sticky="ew", padx=6, pady=6)
+
+        ttk.Label(net_card, text="Workers").grid(row=1, column=0, sticky="w", padx=6, pady=6)
+        self.ent_workers = ttk.Entry(net_card)
+        self.ent_workers.insert(0, str(DEFAULT_WORKERS))
+        self.ent_workers.grid(row=1, column=1, sticky="ew", padx=6, pady=6)
+
+        ttk.Label(net_card, text="Rate limit (s between connects)").grid(row=2, column=0, sticky="w", padx=6, pady=6)
+        self.ent_rate = ttk.Entry(net_card)
+        self.ent_rate.insert(0, str(DEFAULT_CONNECT_DELAY))
+        self.ent_rate.grid(row=2, column=1, sticky="ew", padx=6, pady=6)
+
+        tls_card = ttk.Labelframe(frm, text="TLS / HTTP", style="Card.TLabelframe")
+        tls_card.pack(fill=tk.X, padx=8, pady=8)
+        tls_card.columnconfigure(1, weight=1)
+
+        ttk.Label(tls_card, text="SNI / Host header (optional)").grid(row=0, column=0, sticky="w", padx=6, pady=6)
+        self.ent_sni = ttk.Entry(tls_card)
+        self.ent_sni.grid(row=0, column=1, sticky="ew", padx=6, pady=6)
+
+    # --- About Tab ---
+    def _build_about_tab(self):
+        frm = ttk.Frame(self.tab_about)
+        frm.pack(fill=tk.BOTH, expand=True, padx=18, pady=18)
+        about = (
+            "This tool performs non-destructive checks to help defenders spot likely honeypots on networks they are authorized to test.\n\n"
+            "How scoring works:\n"
+            "• Timeouts / slow RTT raise suspicion.\n"
+            "• Known honeypot banners add strong weight.\n"
+            "• Generic or mismatched signatures add smaller weight.\n"
+            "• TLS and HTTP headers are lightly inspected.\n"
+            "• Correlation: duplicate banners across many ports increase suspicion.\n\n"
+            "Ethics & Legal: Use only on assets you own or with explicit written permission.\n"
+            "No exploitation, no brute force, no evasion."
+        )
+        ttk.Label(frm, text=about, justify=tk.LEFT, wraplength=900).pack(anchor="w")
+
+    # --- Actions ---
+    def log(self, msg: str):
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.txt_log.insert(tk.END, f"[{ts}] {msg}\n")
+        self.txt_log.see(tk.END)
+        self.txt_log.update_idletasks()
+
+    def start_scan(self):
+        if self.scanning:
+            return
+        target = self.ent_ip.get().strip()
+        profile = self.cmb_profile.get()
+        custom_ports_text = self.ent_ports.get().strip()
+        if not target:
+            messagebox.showwarning("Input Error", "Please enter Target IP or Domain.")
+            return
+        if not self.chk_consent_var.get():
+            messagebox.showwarning("Authorization Required", "Confirm you have permission to test this target.")
+            return
+
+        # Resolve target -> IPs (supports domain & IP)
+        try:
+            self.display_target, self.resolved_ips = resolve_target_ips(target)
+        except ValueError as e:
+            messagebox.showerror("Resolution Error", str(e))
+            return
+        if not self.resolved_ips:
+            messagebox.showerror("No IPs", "No IPs resolved for the given target.")
+            return
+
+        # Resolve port list by profile
+        if profile == "Top 100":
+            ports = TOP_100
+        elif profile == "Top 1000":
+            ports = TOP_1000
+        elif profile == "Full (1-65535)":
+            ports = list(range(1, 65536))
+        else:  # Custom
+            try:
+                ports = parse_ports(custom_ports_text)
+            except Exception:
+                messagebox.showerror("Invalid Ports", "Use commas and ranges like 22,80,443,8000-8010")
+                return
+            if not ports:
+                messagebox.showerror("No Ports", "Parsed ports list is empty.")
+                return
+
+        # Read settings
+        try:
+            timeout = float(self.ent_timeout.get())
+            workers = int(self.ent_workers.get())
+            rate = float(self.ent_rate.get())
+        except Exception:
+            messagebox.showerror("Invalid Settings", "Timeout/workers/rate must be numeric.")
+            return
+
+        # Auto-set SNI/Host if user left blank and target is a domain
+        user_sni = self.ent_sni.get().strip()
+        auto_sni = user_sni or (self.display_target if not self._is_literal_ip(self.display_target) else "")
+
+        self.settings = {
+            "timeout": timeout,
+            "workers": workers,
+            "rate_delay": rate,
+            "sni": auto_sni
+        }
+
+        self.scanning = True
+        self.cancel_event.clear()
+        self.results.clear()
+        for i in self.tree.get_children():
+            self.tree.delete(i)
+        self.txt_details.delete("1.0", tk.END)
+        self.ent_min_score.delete(0, tk.END)
+        self.ent_min_score.insert(0, "0")
+
+        total_tasks = len(self.resolved_ips) * len(ports)
+        self.prog.configure(maximum=total_tasks, value=0)
+        self.var_total.set(str(total_tasks))
+        self.var_hi.set("0"); self.var_med.set("0"); self.var_lo.set("0")
+
+        self.log(f"[*] Target: {self.display_target}")
+        self.log(f"[*] Resolved IPs ({len(self.resolved_ips)}): {', '.join(self.resolved_ips)}")
+        if auto_sni:
+            self.log(f"[*] Using SNI/Host: {auto_sni}")
+        rdns = [safe_gethostbyaddr(ip) or "N/A" for ip in self.resolved_ips]
+        self.log(f"[*] Reverse DNS: {', '.join(rdns)}")
+        self.log(f"[*] Starting scan on {len(self.resolved_ips)} IP(s) × {len(ports)} ports = {total_tasks} sockets with {workers} workers (profile: {profile})…")
+
+        threading.Thread(target=self._scan_worker, args=(self.resolved_ips, ports, auto_sni), daemon=True).start()
+
+    def _is_literal_ip(self, s: str) -> bool:
+        try:
+            ip_address(s)
+            return True
+        except ValueError:
+            return False
+
+    def _scan_worker(self, ips: List[str], ports: List[int], sni_host: Optional[str]):
+        workers = max(1, min(2048, int(self.settings.get("workers", DEFAULT_WORKERS))))
+        timeout = float(self.settings.get("timeout", DEFAULT_TIMEOUT))
+
+        tasks = [(ip, p) for ip in ips for p in ports]
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = []
+            for ip, p in tasks:
+                if self.cancel_event.is_set():
+                    break
+                futures.append(ex.submit(detect_honeypot, ip, p, self.settings, self.log, sni_host))
+
+            completed = 0
+            for fut in as_completed(futures):
+                if self.cancel_event.is_set():
+                    break
+                try:
+                    res = fut.result(timeout=timeout + 5)
+                except Exception as e:
+                    self.log(f"[!] Worker error: {e}")
+                    continue
+                with self.lock:
+                    self.results.append(res)
+                self._add_result_to_table(res)
+                completed += 1
+                self.prog.configure(value=completed)
+                self._update_counters()
+
+        # Post-scan correlation: duplicate banners across many ports => suspicious
+        self._correlate_and_refresh()
+
+        self.scanning = False
+        if self.cancel_event.is_set():
+            self.log("[!] Scan cancelled.")
+        else:
+            self.log("[✔] Scan complete.")
+
+    def stop_scan(self):
+        if not self.scanning:
+            return
+        self.cancel_event.set()
+
+    def _add_result_to_table(self, res):
+        service = res.get("service_guess") or "?"
+        rtt = res.get("rtt") if res.get("rtt") is not None else "-"
+        score = res.get("score")
+        cls = res.get("classification")
+        tag = 'hi' if score >= 70 else 'med' if score >= 40 else 'lo'
+        self.tree.insert('', tk.END, values=(res["ip"], res["port"], service, rtt, score, cls), tags=(tag,))
+
+    def _update_counters(self):
+        hi = sum(1 for r in self.results if r.get('score',0) >= 70)
+        med = sum(1 for r in self.results if 40 <= r.get('score',0) < 70)
+        lo = sum(1 for r in self.results if r.get('score',0) < 40)
+        self.var_hi.set(str(hi)); self.var_med.set(str(med)); self.var_lo.set(str(lo))
+
+    def _on_select_result(self, event=None):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        item = self.tree.item(sel[0])
+        vals = item['values']
+        # Find matching result dict
+        ip, port = vals[0], int(vals[1])
+        match = next((r for r in self.results if r['ip']==ip and r['port']==port), None)
+        if not match:
+            return
+        details = [
+            f"Target: {self.display_target}",
+            f"IP: {match['ip']}",
+            f"Port: {match['port']}",
+            f"Service guess: {match.get('service_guess') or '?'}",
+            f"RTT: {match.get('rtt')} s",
+            f"Score: {match.get('score')}",
+            f"Classification: {match.get('classification')}",
+            "",
+            "Reasons:",
+        ]
+        for r in match.get('reasons', []):
+            details.append(f"  - {r}")
+        details.extend(["", "Banner:", (match.get('banner') or '').strip()[:2000]])
+        if match.get('tls_cert'):
+            details.extend(["", "TLS Certificate:", json.dumps(match['tls_cert'], indent=2)])
+        if match.get('http_head'):
+            details.extend(["", "HTTP HEAD:", match['http_head'][:4000]])
+
+        self.txt_details.delete("1.0", tk.END)
+        self.txt_details.insert(tk.END, "\n".join(details))
+        self.txt_details.see("1.0")
+
+    def _sort_tree(self, col, descending):
+        data = [(self.tree.set(child, col), child) for child in self.tree.get_children('')]
+        # Convert numeric columns
+        if col in {"port", "rtt", "score"}:
+            def to_num(x):
+                try:
+                    return float(x)
+                except Exception:
+                    return float('inf')
+            data.sort(key=lambda t: to_num(t[0]), reverse=descending)
+        else:
+            data.sort(key=lambda t: t[0], reverse=descending)
+        for index, (_, iid) in enumerate(data):
+            self.tree.move(iid, '', index)
+        self.tree.heading(col, command=lambda: self._sort_tree(col, not descending))
+
+    def apply_filter(self):
+        try:
+            min_score = float(self.ent_min_score.get())
+        except Exception:
+            min_score = 0
+        # Rebuild table based on filter
+        for i in self.tree.get_children():
+            self.tree.delete(i)
+        for r in self.results:
+            if r.get('score', 0) >= min_score:
+                self._add_result_to_table(r)
+
+    def _correlate_and_refresh(self):
+        """After all ports are scanned, bump scores for duplicate banners across many ports, then refresh table."""
+        if not self.results:
+            return
+        # Build banner frequency map (normalized)
+        def norm(b):
+            b = (b or '').strip().lower()
+            # keep server/product tokens only
+            b = re.sub(r"\s+", " ", b)
+            return b[:120]
+        freq = {}
+        for r in self.results:
+            key = norm(r.get('banner'))
+            if key:
+                freq[key] = freq.get(key, 0) + 1
+        # Update scores
+        changed = False
+        for r in self.results:
+            key = norm(r.get('banner'))
+            if key and freq.get(key, 0) >= 5:  # same banner on 5+ ports is suspicious
+                if 'dup_bump' not in r:
+                    r['score'] += 12
+                    r.setdefault('reasons', []).append(f"Duplicate banner seen on {freq[key]} ports")
+                    r['dup_bump'] = True
+                    changed = True
+            # Reclassify
+            old_cls = r.get('classification')
+            if r['score'] >= 70:
+                r['classification'] = 'High chance of honeypot'
+            elif r['score'] >= 40:
+                r['classification'] = 'Medium suspicion'
+            else:
+                r['classification'] = 'Likely not a honeypot'
+            if r['classification'] != old_cls:
+                changed = True
+        if changed:
+            self.apply_filter()
+            self._update_counters()
+            self.log('[*] Correlation pass applied (duplicate banners across ports).')
+
+    # --- Exporters ---
+    def export_csv(self):
+        if not self.results:
+            messagebox.showinfo("No data", "Run a scan first.")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV","*.csv")])
+        if not path:
+            return
+        try:
+            import csv
+            with open(path, 'w', newline='', encoding='utf-8') as f:
+                w = csv.writer(f)
+                w.writerow(["target","ip","port","service","rtt","score","classification"])
+                for r in self.results:
+                    w.writerow([self.display_target, r['ip'], r['port'], r.get('service_guess') or '', r.get('rtt'), r.get('score'), r.get('classification')])
+            messagebox.showinfo("Export", f"Saved CSV to {path}")
+        except Exception as e:
+            messagebox.showerror("Export failed", str(e))
+
+    def export_html(self):
+        if not self.results:
+            messagebox.showinfo("No data", "Run a scan first.")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".html", filetypes=[("HTML","*.html")])
+        if not path:
+            return
+        try:
+            def esc(x):
+                return (str(x) if x is not None else '').replace('&','&amp;').replace('<','&lt;').replace('>','&gt;')
+            rows = "".join(
+                f"<tr><td>{esc(self.display_target)}</td><td>{esc(r['ip'])}</td><td>{r['port']}</td><td>{esc(r.get('service_guess',''))}</td><td>{esc(r.get('rtt'))}</td><td>{esc(r.get('score'))}</td><td>{esc(r.get('classification'))}</td></tr>"
+                for r in self.results
+            )
+            html = f"""
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>ZeroEthics Honeypot Report</title>
+<style>
+ body {{ font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; padding: 24px; }}
+ table {{ border-collapse: collapse; width: 100%; }} th, td {{ border: 1px solid #ddd; padding: 8px; }} th {{ background: #f3f4f6; }}
+ .hi {{ color: #b00020; }} .med {{ color:#b36b00; }} .lo {{ color:#0a7f00; }}
+</style>
+<h1>ZeroEthics Honeypot Report</h1>
+<p>Target: {esc(self.display_target)}</p>
+<p>Generated: {datetime.now().isoformat()}</p>
+<table><thead><tr><th>Target</th><th>IP</th><th>Port</th><th>Service</th><th>RTT (s)</th><th>Score</th><th>Classification</th></tr></thead><tbody>
+{rows}
+</tbody></table>
+</html>
+"""
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(html)
+            messagebox.showinfo("Export", f"Saved HTML to {path}")
+        except Exception as e:
+            messagebox.showerror("Export failed", str(e))
+
+    def export_json(self):
+        if not self.results:
+            messagebox.showinfo("No data", "Run a scan first.")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("JSON","*.json")])
+        if not path:
+            return
+        try:
+            payload = {
+                "target": self.display_target,
+                "resolved_ips": self.resolved_ips,
+                "generated": datetime.now().isoformat(),
+                "results": self.results
+            }
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            messagebox.showinfo("Export", f"Saved JSON to {path}")
+        except Exception as e:
+            messagebox.showerror("Export failed", str(e))
+
+
+def main():
+    root = tk.Tk()
+    app = ZeroEthicsProApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
